@@ -1,4 +1,5 @@
 import {
+  constants,
   createHmac,
   createPrivateKey,
   createPublicKey,
@@ -13,11 +14,14 @@ import {
 } from "crypto";
 import {
   JWTErrorAlgorithmNotSupport,
+  JWTErrorExpirationRequired,
   JWTErrorExpired,
   JWTErrorInvalidAlgorithm,
   JWTErrorInvalidAudience,
   JWTErrorInvalidIssuer,
   JWTErrorInvalidJwtId,
+  JWTErrorInvalidKey,
+  JWTErrorMalformed,
   JWTErrorInvalidSignature,
   JWTErrorInvalidSubject,
   JWTErrorInvalidToken,
@@ -27,26 +31,47 @@ import {
   JWTErrorPrivateKeyNotFound,
   JWTErrorPublicKeyNotFound,
   JWTErrorSecretNotFound,
+  JWTErrorTokenTooOld,
 } from "./error";
 
 /**
- * The key used to sign and verify the token
+ * A symmetric secret, or an asymmetric key.
  *
- * If input a string, it will be used as the secret
- *
- * Secret is used for HS256, HS384, HS512
- *
- * Private key and public key are used for RS256, RS384, RS512, ES256, ES384, ES512, PS256, PS384, PS512
+ * A PEM string is only accepted when it is passed through
+ * `{ privateKey }` or `{ publicKey }`. Passing a PEM string directly is
+ * rejected, because it would otherwise silently be used as an HMAC secret.
  */
-export type JWTKey = JWTKeySecret | (JWTKeyPrivateKey & JWTKeyPublicKey);
+export type JWTKeySecret = string | Buffer | KeyObject;
 
-export type JWTKeySecret = string | Buffer;
-export type JWTKeyPrivateKey = {
-  privateKey?: PrivateKeyInput | string | Buffer | JsonWebKeyInput;
-};
-export type JWTKeyPublicKey = {
-  publicKey?: PublicKeyInput | string | Buffer | KeyObject | JsonWebKeyInput;
-};
+export interface JWTKeySecretObject {
+  secret: JWTKeySecret;
+}
+
+export interface JWTKeyPrivateKey {
+  privateKey: PrivateKeyInput | string | Buffer | JsonWebKeyInput | KeyObject;
+}
+
+export interface JWTKeyPublicKey {
+  publicKey: PublicKeyInput | string | Buffer | JsonWebKeyInput | KeyObject;
+}
+
+/**
+ * The key used to sign and verify the token.
+ *
+ * Use one of:
+ *
+ * - a string / Buffer / secret `KeyObject`
+ * - `{ secret }`
+ * - `{ privateKey }`
+ * - `{ publicKey }`
+ * - `{ privateKey, publicKey }`
+ */
+export type JWTKey =
+  | JWTKeySecret
+  | JWTKeySecretObject
+  | JWTKeyPrivateKey
+  | JWTKeyPublicKey
+  | (JWTKeyPrivateKey & JWTKeyPublicKey);
 
 /**
  * The algorithm used to sign the token
@@ -72,8 +97,7 @@ export type JWTAlgorithm =
   | "ES256"
   | "ES256K"
   | "ES384"
-  | "ES512"
-  | "EdDSA";
+  | "ES512";
 
 /**
  * Options for the JWT class
@@ -104,9 +128,17 @@ export interface JWTOptions {
    *
    * If set, the token `aud` will be set to this value when sign.
    *
-   * If set, the token `aud` must be same value
+   * If set, the token `aud` must contain at least one of these values
    */
-  audience?: string;
+  audience?: string | string[];
+  /**
+   * Key ID
+   *
+   * If set, the token `kid` will be set to this value when sign.
+   *
+   * If set, the token `kid` must be same value
+   */
+  kid?: string;
   /**
    * Expiration time, in seconds
    *
@@ -133,11 +165,35 @@ export interface JWTOptions {
    * If set, the token `jti` must be same value
    */
   jwtID?: string;
+  /**
+   * Require the `exp` claim when signing and verifying.
+   *
+   * Defaults to `false`; `exp` is optional. Set to `true` to reject tokens
+   * without an expiration time.
+   */
+  requireExpiration?: boolean;
+  /**
+   * Alias for `requireExpiration: false` when set to `true`.
+   */
+  allowNoExpiration?: boolean;
+  /**
+   * Clock tolerance, in seconds, applied to `exp`, `nbf` and `iat`.
+   *
+   * Defaults to `0`.
+   */
+  clockTolerance?: number;
+  /**
+   * Maximum token age, in seconds, measured from `iat`.
+   *
+   * If set, `iat` is required when verifying.
+   */
+  maxTokenAge?: number;
 }
 
 export interface JWTHeader {
   typ?: string;
   alg: JWTAlgorithm | string;
+  kid?: string;
 }
 
 /**
@@ -155,7 +211,7 @@ export interface JWTPayloadRegisteredClaims {
   /**
    * Audience
    */
-  aud?: string | undefined;
+  aud?: string | string[] | undefined;
   /**
    * Expiration Time, in seconds
    */
@@ -199,7 +255,13 @@ export interface JWTSignOptions {
    *
    * If set, the token `aud` will be set to this value when sign.
    */
-  audience?: string;
+  audience?: string | string[];
+  /**
+   * Key ID
+   *
+   * If set, the token `kid` will be set to this value when sign.
+   */
+  kid?: string;
   /**
    * Expiration time, in seconds
    *
@@ -224,6 +286,16 @@ export interface JWTSignOptions {
    * If set, the token `jti` will be set to this value when sign.
    */
   jwtID?: string;
+  /**
+   * Override whether the `exp` claim is required for this call.
+   *
+   * Defaults to the value configured on the instance.
+   */
+  requireExpiration?: boolean;
+  /**
+   * Alias for `requireExpiration: false` when set to `true`.
+   */
+  allowNoExpiration?: boolean;
 }
 
 export interface JWTVerifyOptions {
@@ -242,9 +314,15 @@ export interface JWTVerifyOptions {
   /**
    * Audience
    *
-   * If set, the token `aud` must be same value
+   * If set, the token `aud` must contain at least one of these values
    */
-  audience?: string;
+  audience?: string | string[];
+  /**
+   * Key ID
+   *
+   * If set, the token `kid` must be same value
+   */
+  kid?: string;
   /**
    * Current time, in milliseconds
    *
@@ -259,19 +337,89 @@ export interface JWTVerifyOptions {
    * If set, the token `jti` must be same value
    */
   jwtID?: string;
+  /**
+   * Override whether the `exp` claim is required for this call.
+   *
+   * Defaults to the value configured on the instance.
+   */
+  requireExpiration?: boolean;
+  /**
+   * Alias for `requireExpiration: false` when set to `true`.
+   */
+  allowNoExpiration?: boolean;
+  /**
+   * Clock tolerance, in seconds, applied to `exp`, `nbf` and `iat`.
+   *
+   * Defaults to the value configured on the instance, or `0`.
+   */
+  clockTolerance?: number;
+  /**
+   * Maximum token age, in seconds, measured from `iat`.
+   *
+   * If set, `iat` is required.
+   */
+  maxTokenAge?: number;
 }
 
-const JWT_HASH_ALGORITHM_MAP: Record<
-  JWTAlgorithm | string,
-  string | undefined
-> = {
-  HS256: "sha256",
-  HS384: "sha384",
-  HS512: "sha512",
-  RS256: "sha256",
-  RS384: "sha384",
-  RS512: "sha512",
+type JWTAlgorithmFamily = "hmac" | "rsa" | "pss" | "ec";
+
+interface JWTAlgorithmInfo {
+  readonly family: JWTAlgorithmFamily;
+  readonly hash: string;
+  readonly curve?: string;
+  readonly signatureLength?: number;
+}
+
+const JWT_ALGORITHM_MAP: Record<string, JWTAlgorithmInfo | undefined> = {
+  HS256: { family: "hmac", hash: "sha256" },
+  HS384: { family: "hmac", hash: "sha384" },
+  HS512: { family: "hmac", hash: "sha512" },
+  RS256: { family: "rsa", hash: "sha256" },
+  RS384: { family: "rsa", hash: "sha384" },
+  RS512: { family: "rsa", hash: "sha512" },
+  PS256: { family: "pss", hash: "sha256" },
+  PS384: { family: "pss", hash: "sha384" },
+  PS512: { family: "pss", hash: "sha512" },
+  ES256: {
+    family: "ec",
+    hash: "sha256",
+    curve: "prime256v1",
+    signatureLength: 64,
+  },
+  ES256K: {
+    family: "ec",
+    hash: "sha256",
+    curve: "secp256k1",
+    signatureLength: 64,
+  },
+  ES384: {
+    family: "ec",
+    hash: "sha384",
+    curve: "secp384r1",
+    signatureLength: 96,
+  },
+  ES512: {
+    family: "ec",
+    hash: "sha512",
+    curve: "secp521r1",
+    signatureLength: 132,
+  },
 };
+
+const JWT_REGISTERED_CLAIMS = [
+  "iss",
+  "sub",
+  "aud",
+  "exp",
+  "nbf",
+  "iat",
+  "jti",
+] as const;
+
+const JWT_PEM_MARKER = Buffer.from("-----BEGIN");
+
+const JWT_MIN_SECRET_BYTES = 32;
+const JWT_MIN_RSA_MODULUS_BITS = 2048;
 
 /**
  * A class to create and verify JSON Web Tokens
@@ -286,20 +434,20 @@ export class JWT {
    *
    * Secret is for HS256, HS384, HS512
    */
-  private readonly secret?: KeyObject;
+  private readonly secret?: KeyObject | undefined;
 
   /**
    * The private key used to sign the token
    *
    * Private key is for RS256, RS384, RS512, ES256, ES384, ES512, PS256, PS384, PS512
    */
-  private readonly privateKey?: KeyObject;
+  private readonly privateKey?: KeyObject | undefined;
   /**
    * The public key used to verify the token
    *
    * Public key is for RS256, RS384, RS512, ES256, ES384, ES512, PS256, PS384, PS512
    */
-  public readonly publicKey?: KeyObject;
+  public readonly publicKey?: KeyObject | undefined;
 
   /**
    * The algorithm used to sign the token
@@ -318,63 +466,195 @@ export class JWT {
 
   public issuer?: string | undefined;
   public subject?: string | undefined;
-  public audience?: string | undefined;
+  public audience?: string | string[] | undefined;
+  public kid?: string | undefined;
   public expirationTime?: number | undefined;
   public notBefore?: number | undefined;
   public issuedAt?: number | undefined;
   public jwtID?: string | undefined;
+  public requireExpiration: boolean;
+  public clockTolerance: number;
+  public maxTokenAge?: number | undefined;
 
   /**
    * Create a new JWT instance
-   * @param secret The secret used to sign the token
+   * @param key The secret or key used to sign and verify the token
    * @param options Options for the token
    */
   constructor(key: JWTKey, options: JWTOptions = {}) {
-    if (typeof key === "string") {
-      this.secret = createSecretKey(key, "utf-8");
-      this.algorithm = options.algorithm ?? "HS256";
-    } else if (key instanceof Buffer) {
-      this.secret = createSecretKey(key);
-      this.algorithm = options.algorithm ?? "HS256";
-    } else {
-      const { privateKey, publicKey } = key as JWTKeyPrivateKey &
-        JWTKeyPublicKey;
+    let secret: KeyObject | undefined;
+    let privateKey: KeyObject | undefined;
+    let publicKey: KeyObject | undefined;
 
-      if (privateKey) {
-        this.privateKey = createPrivateKey(privateKey);
-        // create public key from private key
-        this.publicKey = createPublicKey(this.privateKey);
-      } else if (publicKey) {
-        // only set public key
-        this.publicKey = createPublicKey(publicKey);
+    if (
+      typeof key === "string" ||
+      Buffer.isBuffer(key) ||
+      key instanceof KeyObject
+    ) {
+      secret = JWT.toSecretKey(key);
+    } else if (typeof key === "object" && key !== null) {
+      const input = key as {
+        secret?: JWTKeySecret;
+        privateKey?: JWTKeyPrivateKey["privateKey"];
+        publicKey?: JWTKeyPublicKey["publicKey"];
+      };
+      const hasSecret = input.secret !== undefined;
+      const hasPrivateKey = input.privateKey !== undefined;
+      const hasPublicKey = input.publicKey !== undefined;
+
+      if (hasSecret && (hasPrivateKey || hasPublicKey)) {
+        throw new JWTErrorInvalidKey(
+          "provide either `secret` or `privateKey` / `publicKey`, not both",
+        );
       }
 
-      this.algorithm = options.algorithm ?? "RS256";
+      if (hasSecret) {
+        secret = JWT.toSecretKey(input.secret as JWTKeySecret);
+      } else if (hasPrivateKey) {
+        privateKey = JWT.toPrivateKey(
+          input.privateKey as JWTKeyPrivateKey["privateKey"],
+        );
+        // derive the public key from the private key
+        let derivedPublicKey: KeyObject;
+        try {
+          derivedPublicKey = createPublicKey(privateKey);
+        } catch (error) {
+          throw new JWTErrorInvalidKey(
+            `invalid private key: ${JWT.errorMessage(error)}`,
+          );
+        }
+        if (hasPublicKey) {
+          const providedPublicKey = JWT.toPublicKey(
+            input.publicKey as JWTKeyPublicKey["publicKey"],
+          );
+          let matches: boolean;
+          try {
+            matches = derivedPublicKey.equals(providedPublicKey);
+          } catch {
+            matches = false;
+          }
+          if (!matches) {
+            throw new JWTErrorInvalidKey(
+              "the provided `publicKey` does not match `privateKey`",
+            );
+          }
+          publicKey = providedPublicKey;
+        } else {
+          publicKey = derivedPublicKey;
+        }
+      } else if (hasPublicKey) {
+        publicKey = JWT.toPublicKey(
+          input.publicKey as JWTKeyPublicKey["publicKey"],
+        );
+      } else {
+        throw new JWTErrorInvalidKey(
+          "the key must be a secret, a private key, or a public key",
+        );
+      }
+    } else {
+      throw new JWTErrorInvalidKey(
+        "the key must be a secret, a private key, or a public key",
+      );
     }
+
+    const keyObject = secret ?? privateKey ?? publicKey;
+    if (!keyObject) {
+      throw new JWTErrorInvalidKey(
+        "the key must be a secret, a private key, or a public key",
+      );
+    }
+
+    const algorithm = options.algorithm ?? JWT.defaultAlgorithm(keyObject);
+    const info = JWT.algorithmInfo(algorithm);
+
+    if (info.family === "hmac") {
+      if (!secret) {
+        throw new JWTErrorInvalidKey(
+          `algorithm \`${algorithm}\` requires a secret`,
+        );
+      }
+      JWT.assertSecretKey(secret);
+    } else {
+      if (secret) {
+        throw new JWTErrorInvalidKey(
+          `algorithm \`${algorithm}\` requires an asymmetric key`,
+        );
+      }
+      if (privateKey) JWT.assertAsymmetricKey(privateKey, algorithm);
+      if (publicKey) JWT.assertAsymmetricKey(publicKey, algorithm);
+    }
+
+    this.secret = secret;
+    this.privateKey = privateKey;
+    this.publicKey = publicKey;
+    this.algorithm = algorithm;
 
     this.issuer = options.issuer;
     this.subject = options.subject;
     this.audience = options.audience;
+    this.kid = options.kid;
     this.expirationTime = options.expirationTime;
     this.notBefore = options.notBefore;
     this.issuedAt = options.issuedAt;
     this.jwtID = options.jwtID;
+    this.requireExpiration = JWT.resolveRequireExpiration(false, options);
+    this.clockTolerance = JWT.assertNonNegativeNumber(
+      options.clockTolerance === undefined ? 0 : options.clockTolerance,
+      "clockTolerance",
+    );
+    this.maxTokenAge =
+      options.maxTokenAge === undefined
+        ? undefined
+        : JWT.assertNonNegativeNumber(options.maxTokenAge, "maxTokenAge");
+
+    if (this.expirationTime !== undefined) {
+      JWT.assertNumericDate(this.expirationTime, "expirationTime");
+    }
+    if (this.notBefore !== undefined) {
+      JWT.assertNumericDate(this.notBefore, "notBefore");
+    }
+    if (this.issuedAt !== undefined) {
+      JWT.assertNumericDate(this.issuedAt, "issuedAt");
+    }
+    if (this.audience !== undefined) {
+      JWT.assertAudience(this.audience, "audience");
+    }
+    for (const [name, value] of [
+      ["issuer", this.issuer],
+      ["subject", this.subject],
+      ["jwtID", this.jwtID],
+      ["kid", this.kid],
+    ] as const) {
+      if (value !== undefined && typeof value !== "string") {
+        throw new JWTErrorInvalidToken(`the \`${name}\` must be a string`);
+      }
+    }
   }
 
   /**
    * @returns The header of the token
    */
-  private buildHeader(): JWTHeader {
-    return {
+  private buildHeader(options: JWTSignOptions = {}): JWTHeader {
+    const kid = options.kid ?? this.kid;
+    if (kid !== undefined) JWT.assertString(kid, "kid");
+
+    const header: JWTHeader = {
       alg: this.algorithm,
       typ: "JWT",
     };
+    if (kid !== undefined) header.kid = kid;
+
+    return header;
   }
 
   private buildPayload(
     input: JWTPayload,
     options: JWTSignOptions = {},
   ): JWTPayload {
+    if (typeof input !== "object" || input === null || Array.isArray(input)) {
+      throw new JWTErrorInvalidToken("the payload must be a JSON object");
+    }
+
     const rc: JWTPayloadRegisteredClaims = {
       iss: this.issuer ?? options.issuer,
       sub: this.subject ?? options.subject,
@@ -385,7 +665,47 @@ export class JWT {
       jti: this.jwtID ?? options.jwtID,
     };
 
-    return { ...rc, ...input };
+    const payload: Record<string, unknown> = { ...rc };
+    // `undefined` means "not provided", it must not override a registered
+    // claim with `undefined` (JSON.stringify would silently drop it).
+    for (const [name, value] of Object.entries(input)) {
+      if (value !== undefined) payload[name] = value;
+    }
+    for (const claim of JWT_REGISTERED_CLAIMS) {
+      if (payload[claim] === undefined) delete payload[claim];
+    }
+
+    this.checkSignPayload(payload, options);
+
+    return payload as JWTPayload;
+  }
+
+  private checkSignPayload(
+    payload: Record<string, unknown>,
+    options: JWTSignOptions = {},
+  ): void {
+    const requireExpiration = JWT.resolveRequireExpiration(
+      this.requireExpiration,
+      options,
+    );
+    if (payload.exp === undefined) {
+      if (requireExpiration) throw new JWTErrorExpirationRequired();
+    } else {
+      JWT.assertNumericDate(payload.exp, "exp");
+    }
+
+    if (payload.nbf !== undefined) JWT.assertNumericDate(payload.nbf, "nbf");
+    if (payload.iat !== undefined) JWT.assertNumericDate(payload.iat, "iat");
+
+    for (const claim of ["iss", "sub", "jti"] as const) {
+      if (payload[claim] !== undefined) {
+        JWT.assertString(payload[claim], claim);
+      }
+    }
+    if (payload.aud !== undefined) JWT.assertAudience(payload.aud, "aud");
+
+    const kid = options.kid ?? this.kid;
+    if (kid !== undefined) JWT.assertString(kid, "kid");
   }
 
   private buildSignature(
@@ -393,17 +713,14 @@ export class JWT {
     algorithm: JWTAlgorithm | string,
     encoding: BufferEncoding,
   ): string {
-    switch (algorithm) {
-      case "HS256":
-      case "HS384":
-      case "HS512":
+    const info = JWT.algorithmInfo(algorithm);
+    switch (info.family) {
+      case "hmac":
         return this.buildSignatureHmac(input, algorithm, encoding);
-      case "RS256":
-      case "RS384":
-      case "RS512":
-        return this.buildSignatureSign(input, algorithm, encoding);
-      default:
-        throw new JWTErrorAlgorithmNotSupport(algorithm);
+      case "rsa":
+      case "pss":
+      case "ec":
+        return this.buildSignatureAsymmetric(input, algorithm, encoding);
     }
   }
 
@@ -420,18 +737,36 @@ export class JWT {
     return hmac.digest("base64url");
   }
 
-  private buildSignatureSign(
+  private buildSignatureAsymmetric(
     input: string,
     algorithm: JWTAlgorithm | string,
     encoding: BufferEncoding,
   ): string {
     if (!this.privateKey) throw new JWTErrorPrivateKeyNotFound();
 
-    const sign = createSign(JWT.hashAlgorithm(algorithm));
+    const info = JWT.algorithmInfo(algorithm);
+    const sign = createSign(info.hash);
     sign.update(input, encoding);
     sign.end();
 
-    return sign.sign(this.privateKey, "base64url");
+    switch (info.family) {
+      case "ec":
+        return sign.sign(
+          { key: this.privateKey, dsaEncoding: "ieee-p1363" },
+          "base64url",
+        );
+      case "pss":
+        return sign.sign(
+          {
+            key: this.privateKey,
+            padding: constants.RSA_PKCS1_PSS_PADDING,
+            saltLength: constants.RSA_PSS_SALTLEN_DIGEST,
+          },
+          "base64url",
+        );
+      default:
+        return sign.sign(this.privateKey, "base64url");
+    }
   }
 
   /**
@@ -439,7 +774,7 @@ export class JWT {
    * @returns The signed token
    */
   public sign(input: JWTPayload, options: JWTSignOptions = {}): string {
-    const h = JWT.encode(this.buildHeader());
+    const h = JWT.encode(this.buildHeader(options));
     const p = JWT.encode(this.buildPayload(input, options));
 
     const hp = `${h}.${p}`;
@@ -449,13 +784,13 @@ export class JWT {
     return `${hp}.${s}`;
   }
 
-  private checkHeader(input: JWTHeader) {
+  private checkHeader(input: JWTHeader, options: JWTVerifyOptions = {}) {
     // the header is not trusted, check the types before use
     const typ: unknown = input.typ;
-    if (typ !== undefined && typ !== null && typeof typ !== "string") {
+    if (typ !== undefined && typeof typ !== "string") {
       throw new JWTErrorInvalidToken("the `typ` must be a string");
     }
-    if (typ && typ !== "JWT") {
+    if (typ !== undefined && typ !== "JWT") {
       throw new JWTErrorInvalidType(typ);
     }
 
@@ -467,52 +802,124 @@ export class JWT {
     if (alg !== this.algorithm) {
       throw new JWTErrorInvalidAlgorithm(alg, this.algorithm);
     }
+    // the algorithm must be supported, even if the instance was mutated
+    JWT.algorithmInfo(alg);
+
+    const kid: unknown = input.kid;
+    if (kid !== undefined && typeof kid !== "string") {
+      throw new JWTErrorInvalidToken("the `kid` must be a string");
+    }
+    const expectedKid = options.kid ?? this.kid;
+    if (expectedKid !== undefined && kid !== expectedKid) {
+      throw new JWTErrorInvalidToken(`the \`kid\` must be \`${expectedKid}\``);
+    }
   }
 
   private checkPayload(input: JWTPayload, options: JWTVerifyOptions = {}) {
+    const payload = input as Record<string, unknown>;
+
     // check issuer
     const iss = this.issuer ?? options.issuer;
-    if (iss && iss !== input.iss) {
-      throw new JWTErrorInvalidIssuer(input.iss, iss);
+    if (
+      iss !== undefined &&
+      (typeof payload.iss !== "string" || payload.iss !== iss)
+    ) {
+      throw new JWTErrorInvalidIssuer(payload.iss, iss);
     }
 
     // check subject
     const sub = this.subject ?? options.subject;
-    if (sub && sub !== input.sub) {
-      throw new JWTErrorInvalidSubject(input.sub, sub);
-    }
-    // check audience
-    const aud = this.audience ?? options.audience;
-    if (aud && aud !== input.aud) {
-      throw new JWTErrorInvalidAudience(input.aud, aud);
+    if (
+      sub !== undefined &&
+      (typeof payload.sub !== "string" || payload.sub !== sub)
+    ) {
+      throw new JWTErrorInvalidSubject(payload.sub, sub);
     }
 
-    const n = JWT.ms2s(options.currentTime ?? Date.now());
-    // a not finite current time would pass every time check
-    if (!Number.isFinite(n)) {
-      throw new TypeError("The `currentTime` must be a finite number");
-    }
-    // check expiration time, the current time must be before `exp`
-    const exp: unknown = input.exp;
-    if (exp !== undefined && exp !== null) {
-      if (typeof exp !== "number" || !Number.isFinite(exp)) {
-        throw new JWTErrorInvalidToken("the `exp` must be a number");
+    // check audience
+    const aud = this.audience ?? options.audience;
+    if (aud !== undefined) {
+      const expect = Array.isArray(aud) ? aud : [aud];
+      let actual: string[];
+      if (payload.aud === undefined) {
+        actual = [];
+      } else if (typeof payload.aud === "string") {
+        actual = [payload.aud];
+      } else if (
+        Array.isArray(payload.aud) &&
+        payload.aud.every((item) => typeof item === "string")
+      ) {
+        actual = payload.aud as string[];
+      } else {
+        throw new JWTErrorInvalidAudience(payload.aud, aud);
       }
-      if (exp <= n) throw new JWTErrorExpired(exp);
-    }
-    // check not before
-    const nbf: unknown = input.nbf;
-    if (nbf !== undefined && nbf !== null) {
-      if (typeof nbf !== "number" || !Number.isFinite(nbf)) {
-        throw new JWTErrorInvalidToken("the `nbf` must be a number");
+      if (!expect.some((item) => actual.includes(item))) {
+        throw new JWTErrorInvalidAudience(payload.aud, aud);
       }
-      if (nbf > n) throw new JWTErrorNotBefore(nbf);
     }
 
     // check jwt id
     const jti = this.jwtID ?? options.jwtID;
-    if (jti && jti !== input.jti) {
-      throw new JWTErrorInvalidJwtId(input.jti, jti);
+    if (
+      jti !== undefined &&
+      (typeof payload.jti !== "string" || payload.jti !== jti)
+    ) {
+      throw new JWTErrorInvalidJwtId(payload.jti, jti);
+    }
+
+    const currentTime =
+      options.currentTime === undefined ? Date.now() : options.currentTime;
+    if (typeof currentTime !== "number" || !Number.isFinite(currentTime)) {
+      throw new TypeError("The `currentTime` must be a finite number");
+    }
+    const now = JWT.ms2s(currentTime);
+    const clockTolerance =
+      options.clockTolerance === undefined
+        ? this.clockTolerance
+        : JWT.assertNonNegativeNumber(options.clockTolerance, "clockTolerance");
+    const maxTokenAge =
+      options.maxTokenAge === undefined
+        ? this.maxTokenAge
+        : options.maxTokenAge;
+    const maxAge =
+      maxTokenAge === undefined
+        ? undefined
+        : JWT.assertNonNegativeNumber(maxTokenAge, "maxTokenAge");
+
+    // check expiration time, the current time must be before `exp`
+    const requireExpiration = JWT.resolveRequireExpiration(
+      this.requireExpiration,
+      options,
+    );
+    if (payload.exp === undefined) {
+      if (requireExpiration) throw new JWTErrorExpirationRequired();
+    } else {
+      const exp = JWT.assertNumericDate(payload.exp, "exp");
+      if (exp <= now - clockTolerance) throw new JWTErrorExpired(exp);
+    }
+
+    // check not before
+    if (payload.nbf !== undefined) {
+      const nbf = JWT.assertNumericDate(payload.nbf, "nbf");
+      if (nbf > now + clockTolerance) throw new JWTErrorNotBefore(nbf);
+    }
+
+    // check issued at
+    let issuedAt: number | undefined;
+    if (payload.iat !== undefined) {
+      issuedAt = JWT.assertNumericDate(payload.iat, "iat");
+    }
+
+    // check maximum token age
+    if (maxAge !== undefined) {
+      if (issuedAt === undefined) {
+        throw new JWTErrorInvalidToken(
+          "the `iat` is required when `maxTokenAge` is set",
+        );
+      }
+      if (now - issuedAt > maxAge + clockTolerance) {
+        throw new JWTErrorTokenTooOld(issuedAt, maxAge);
+      }
     }
   }
 
@@ -522,39 +929,41 @@ export class JWT {
     algorithm: JWTAlgorithm | string,
     encoding: BufferEncoding = "utf-8",
   ) {
-    switch (this.algorithm) {
-      case "HS256":
-      case "HS384":
-      case "HS512":
-        return this.checkSignatureHmac(signature, input, algorithm, encoding);
-      case "RS256":
-      case "RS384":
-      case "RS512":
-        return this.checkSignatureVerify(signature, input, algorithm, encoding);
-      default:
-        throw new JWTErrorAlgorithmNotSupport(algorithm);
+    let sig: Buffer;
+    try {
+      sig = JWT.decodeBase64Url(signature);
+    } catch {
+      throw new JWTErrorInvalidSignature();
     }
+
+    const info = JWT.algorithmInfo(algorithm);
+    if (info.family === "hmac") {
+      return this.checkSignatureHmac(sig, input, algorithm, encoding);
+    }
+    return this.checkSignatureAsymmetric(sig, input, algorithm, encoding);
   }
 
   private checkSignatureHmac(
-    signature: string,
+    signature: Buffer,
     input: string,
     algorithm: JWTAlgorithm | string,
     encoding: BufferEncoding = "utf-8",
   ) {
     const expect = Buffer.from(
-      this.buildSignature(input, algorithm, encoding),
-      "utf-8",
+      this.buildSignatureHmac(input, algorithm, encoding),
+      "base64url",
     );
-    const actual = Buffer.from(signature, "utf-8");
     // compare in constant time
-    if (expect.length !== actual.length || !timingSafeEqual(expect, actual)) {
+    if (
+      expect.length !== signature.length ||
+      !timingSafeEqual(expect, signature)
+    ) {
       throw new JWTErrorInvalidSignature();
     }
   }
 
-  private checkSignatureVerify(
-    signature: string,
+  private checkSignatureAsymmetric(
+    signature: Buffer,
     input: string,
     algorithm: JWTAlgorithm | string,
     encoding: BufferEncoding = "utf-8",
@@ -563,17 +972,48 @@ export class JWT {
       throw new JWTErrorPublicKeyNotFound();
     }
 
-    // the base64 url decoder is lenient, only accept the canonical encoding
-    const sig = Buffer.from(signature, "base64url");
-    if (sig.toString("base64url") !== signature) {
+    const info = JWT.algorithmInfo(algorithm);
+    if (
+      info.family === "ec" &&
+      info.signatureLength !== undefined &&
+      signature.length !== info.signatureLength
+    ) {
       throw new JWTErrorInvalidSignature();
     }
 
-    const verify = createVerify(JWT.hashAlgorithm(algorithm));
+    const verify = createVerify(info.hash);
     verify.update(input, encoding);
     verify.end();
 
-    if (!verify.verify(this.publicKey, sig)) {
+    let valid: boolean;
+    try {
+      switch (info.family) {
+        case "ec":
+          valid = verify.verify(
+            { key: this.publicKey, dsaEncoding: "ieee-p1363" },
+            signature,
+          );
+          break;
+        case "pss":
+          valid = verify.verify(
+            {
+              key: this.publicKey,
+              padding: constants.RSA_PKCS1_PSS_PADDING,
+              saltLength: constants.RSA_PSS_SALTLEN_DIGEST,
+            },
+            signature,
+          );
+          break;
+        default:
+          valid = verify.verify(this.publicKey, signature);
+          break;
+      }
+    } catch {
+      // Node may throw for malformed signatures instead of returning false.
+      throw new JWTErrorInvalidSignature();
+    }
+
+    if (!valid) {
       throw new JWTErrorInvalidSignature();
     }
   }
@@ -596,9 +1036,10 @@ export class JWT {
     }
     const [header, payload, signature] = parts as [string, string, string];
 
-    // check header
+    // decode the header only to learn the algorithm, never trust it before
+    // the signature is verified
     const h = JWT.decodeObject<JWTHeader>(header, "header");
-    this.checkHeader(h);
+    this.checkHeader(h, options);
 
     // check signature, before anything in payload is trusted
     const hp = `${header}.${payload}`;
@@ -622,10 +1063,10 @@ export class JWT {
     try {
       r = JWT.decode(data);
     } catch {
-      throw new JWTErrorInvalidToken(`the ${part} is not valid JSON`);
+      throw new JWTErrorMalformed(`the ${part} is not valid base64url or JSON`);
     }
     if (typeof r !== "object" || r === null || Array.isArray(r)) {
-      throw new JWTErrorInvalidToken(`the ${part} must be a JSON object`);
+      throw new JWTErrorMalformed(`the ${part} must be a JSON object`);
     }
     return r as T;
   }
@@ -636,11 +1077,275 @@ export class JWT {
    * @returns hash algorithm
    */
   public static hashAlgorithm(algorithm: JWTAlgorithm | string): string {
-    const a = JWT_HASH_ALGORITHM_MAP[algorithm];
-    if (!a) {
+    return JWT.algorithmInfo(algorithm).hash;
+  }
+
+  private static algorithmInfo(
+    algorithm: JWTAlgorithm | string,
+  ): JWTAlgorithmInfo {
+    if (
+      typeof algorithm !== "string" ||
+      !Object.prototype.hasOwnProperty.call(JWT_ALGORITHM_MAP, algorithm)
+    ) {
+      throw new JWTErrorAlgorithmNotSupport(String(algorithm));
+    }
+    const info = JWT_ALGORITHM_MAP[algorithm];
+    if (!info) {
       throw new JWTErrorAlgorithmNotSupport(algorithm);
     }
-    return a;
+    return info;
+  }
+
+  private static defaultAlgorithm(key: KeyObject): JWTAlgorithm {
+    if (key.type === "secret") return "HS256";
+
+    switch (key.asymmetricKeyType) {
+      case "rsa":
+        return "RS256";
+      case "rsa-pss":
+        return "PS256";
+      case "ec": {
+        const curve = JWT.normalizeCurve(key.asymmetricKeyDetails?.namedCurve);
+        switch (curve) {
+          case "prime256v1":
+            return "ES256";
+          case "secp384r1":
+            return "ES384";
+          case "secp521r1":
+            return "ES512";
+          case "secp256k1":
+            return "ES256K";
+          default:
+            throw new JWTErrorInvalidKey(
+              `unsupported EC curve \`${String(curve)}\``,
+            );
+        }
+      }
+      default:
+        throw new JWTErrorInvalidKey(
+          `unsupported key type \`${String(key.asymmetricKeyType)}\``,
+        );
+    }
+  }
+
+  private static normalizeCurve(curve: string | undefined): string | undefined {
+    switch (curve) {
+      case "P-256":
+      case "prime256v1":
+      case "secp256r1":
+        return "prime256v1";
+      case "P-384":
+      case "secp384r1":
+        return "secp384r1";
+      case "P-521":
+      case "secp521r1":
+        return "secp521r1";
+      case "secp256k1":
+        return "secp256k1";
+      default:
+        return curve;
+    }
+  }
+
+  private static toSecretKey(input: JWTKeySecret): KeyObject {
+    if (input instanceof KeyObject) {
+      if (input.type !== "secret") {
+        throw new JWTErrorInvalidKey(
+          "an asymmetric key must be passed as `privateKey` or `publicKey`",
+        );
+      }
+      JWT.assertSecretKey(input);
+      return input;
+    }
+
+    let buf: Buffer;
+    if (typeof input === "string") {
+      buf = Buffer.from(input, "utf-8");
+    } else if (Buffer.isBuffer(input)) {
+      buf = input;
+    } else {
+      throw new JWTErrorInvalidKey(
+        "the secret must be a string, a Buffer, or a secret KeyObject",
+      );
+    }
+
+    if (buf.includes(JWT_PEM_MARKER)) {
+      throw new JWTErrorInvalidKey(
+        "a PEM key must be passed as `privateKey` or `publicKey`",
+      );
+    }
+
+    let key: KeyObject;
+    try {
+      key = createSecretKey(buf);
+    } catch (error) {
+      throw new JWTErrorInvalidKey(
+        `invalid secret: ${JWT.errorMessage(error)}`,
+      );
+    }
+    JWT.assertSecretKey(key);
+    return key;
+  }
+
+  private static toPrivateKey(
+    input: JWTKeyPrivateKey["privateKey"],
+  ): KeyObject {
+    if (input instanceof KeyObject) {
+      if (input.type !== "private") {
+        throw new JWTErrorInvalidKey("`privateKey` must be a private key");
+      }
+      return input;
+    }
+    try {
+      return createPrivateKey(input);
+    } catch (error) {
+      throw new JWTErrorInvalidKey(
+        `invalid private key: ${JWT.errorMessage(error)}`,
+      );
+    }
+  }
+
+  private static toPublicKey(input: JWTKeyPublicKey["publicKey"]): KeyObject {
+    if (input instanceof KeyObject) {
+      if (input.type === "public") return input;
+      if (input.type === "private") {
+        try {
+          return createPublicKey(input);
+        } catch (error) {
+          throw new JWTErrorInvalidKey(
+            `invalid public key: ${JWT.errorMessage(error)}`,
+          );
+        }
+      }
+      throw new JWTErrorInvalidKey(
+        "`publicKey` must be a public or private key",
+      );
+    }
+    try {
+      return createPublicKey(input);
+    } catch (error) {
+      throw new JWTErrorInvalidKey(
+        `invalid public key: ${JWT.errorMessage(error)}`,
+      );
+    }
+  }
+
+  private static assertSecretKey(key: KeyObject): void {
+    if (key.type !== "secret") {
+      throw new JWTErrorInvalidKey("the secret must be a symmetric key");
+    }
+    if ((key.symmetricKeySize ?? 0) < JWT_MIN_SECRET_BYTES) {
+      throw new JWTErrorInvalidKey(
+        `the secret must be at least ${JWT_MIN_SECRET_BYTES} bytes`,
+      );
+    }
+  }
+
+  private static assertAsymmetricKey(
+    key: KeyObject,
+    algorithm: JWTAlgorithm | string,
+  ): void {
+    const info = JWT.algorithmInfo(algorithm);
+    const type = key.asymmetricKeyType;
+    const details = key.asymmetricKeyDetails;
+
+    if (info.family === "rsa" || info.family === "pss") {
+      if (type !== "rsa" && !(info.family === "pss" && type === "rsa-pss")) {
+        throw new JWTErrorInvalidKey(
+          `algorithm \`${algorithm}\` requires an RSA key`,
+        );
+      }
+      const modulusLength = details?.modulusLength ?? 0;
+      if (modulusLength < JWT_MIN_RSA_MODULUS_BITS) {
+        throw new JWTErrorInvalidKey(
+          `the RSA modulus must be at least ${JWT_MIN_RSA_MODULUS_BITS} bits`,
+        );
+      }
+      return;
+    }
+
+    if (info.family === "ec") {
+      if (type !== "ec") {
+        throw new JWTErrorInvalidKey(
+          `algorithm \`${algorithm}\` requires an EC key`,
+        );
+      }
+      const curve = JWT.normalizeCurve(details?.namedCurve);
+      if (curve !== info.curve) {
+        throw new JWTErrorInvalidKey(
+          `algorithm \`${algorithm}\` requires the \`${String(info.curve)}\` curve`,
+        );
+      }
+      return;
+    }
+
+    throw new JWTErrorInvalidKey(
+      `algorithm \`${algorithm}\` requires a secret`,
+    );
+  }
+
+  private static errorMessage(error: unknown): string {
+    return error instanceof Error ? error.message : String(error);
+  }
+
+  private static resolveRequireExpiration(
+    defaultValue: boolean,
+    options: { requireExpiration?: boolean; allowNoExpiration?: boolean },
+  ): boolean {
+    if (options.requireExpiration !== undefined) {
+      if (typeof options.requireExpiration !== "boolean") {
+        throw new TypeError("The `requireExpiration` must be a boolean");
+      }
+      return options.requireExpiration;
+    }
+    if (options.allowNoExpiration !== undefined) {
+      if (typeof options.allowNoExpiration !== "boolean") {
+        throw new TypeError("The `allowNoExpiration` must be a boolean");
+      }
+      return !options.allowNoExpiration;
+    }
+    return defaultValue;
+  }
+
+  private static assertNumericDate(value: unknown, claim: string): number {
+    if (typeof value !== "number" || !Number.isFinite(value)) {
+      throw new JWTErrorInvalidToken(
+        `the \`${claim}\` must be a finite number`,
+      );
+    }
+    return value;
+  }
+
+  private static assertNonNegativeNumber(value: unknown, name: string): number {
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+      throw new TypeError(
+        `The \`${name}\` must be a non-negative finite number`,
+      );
+    }
+    return value;
+  }
+
+  private static assertString(value: unknown, claim: string): string {
+    if (typeof value !== "string") {
+      throw new JWTErrorInvalidToken(`the \`${claim}\` must be a string`);
+    }
+    return value;
+  }
+
+  private static assertAudience(
+    value: unknown,
+    claim: string,
+  ): string | string[] {
+    if (typeof value === "string") return value;
+    if (
+      Array.isArray(value) &&
+      value.every((item) => typeof item === "string")
+    ) {
+      return value as string[];
+    }
+    throw new JWTErrorInvalidToken(
+      `the \`${claim}\` must be a string or an array of strings`,
+    );
   }
 
   /**
@@ -652,7 +1357,28 @@ export class JWT {
     data: string,
     encoding: BufferEncoding = "utf-8",
   ): T {
-    return JSON.parse(Buffer.from(data, "base64url").toString(encoding));
+    const text = JWT.decodeBase64Url(data).toString(encoding);
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      throw new JWTErrorMalformed("the token is not valid JSON");
+    }
+  }
+
+  /**
+   * Decode a base64url segment, rejecting anything that is not the canonical
+   * unpadded encoding. This prevents multiple valid serializations of the same
+   * token from bypassing exact-string checks.
+   */
+  private static decodeBase64Url(data: string): Buffer {
+    if (typeof data !== "string" || !/^[A-Za-z0-9_-]*$/.test(data)) {
+      throw new JWTErrorMalformed("the token is not valid base64url");
+    }
+    const decoded = Buffer.from(data, "base64url");
+    if (decoded.toString("base64url") !== data) {
+      throw new JWTErrorMalformed("the token is not canonical base64url");
+    }
+    return decoded;
   }
 
   /**
@@ -676,9 +1402,15 @@ export class JWT {
     if (typeof input !== "string") {
       throw new JWTErrorInvalidToken("the token must be a string");
     }
-    const r = input.split(".", 3);
+    const r = input.split(".", 4);
     if (r.length !== 3) {
       throw new JWTErrorInvalidTokenLength(r.length);
+    }
+    for (const part of r) {
+      if (part.length === 0) {
+        throw new JWTErrorMalformed("the token has an empty part");
+      }
+      JWT.decodeBase64Url(part);
     }
 
     return r as [string, string, string];

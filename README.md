@@ -19,14 +19,24 @@ yarn add @liuhlightning/jwt
 ```typescript
 import JWT from "@liuhlightning/jwt";
 
-const jwt = new JWT("your jwt secret");
+// An HMAC secret must be at least 32 bytes.
+const jwt = new JWT("a-string-secret-at-least-256-bits-long");
 ```
 
 ### Sign a token
 
 ```typescript
-const token = jwt.sign({ uid: 1234, username: "alex" });
+const token = jwt.sign({
+  uid: 1234,
+  username: "alex",
+  exp: jwt.now + 3600, // optional, but recommended
+});
 ```
+
+`exp` is optional. A token without `exp` never expires, so production tokens
+should normally set it. The `expirationTime` option is an alternative way to set
+it. Set `requireExpiration: true` on the instance (or per call) to reject tokens
+that do not have an expiration time.
 
 ### Verify a token and use payload
 
@@ -50,20 +60,23 @@ try {
 
 ## Algorithms
 
-| Algorithm               | Key                      |
-| ----------------------- | ------------------------ |
-| `HS256` `HS384` `HS512` | secret (string / Buffer) |
-| `RS256` `RS384` `RS512` | RSA private / public key |
+| Algorithm                        | Key                              |
+| -------------------------------- | -------------------------------- |
+| `HS256` `HS384` `HS512`          | secret (string / Buffer, >= 32B) |
+| `RS256` `RS384` `RS512`          | RSA private / public key         |
+| `PS256` `PS384` `PS512`          | RSA private / public key         |
+| `ES256` `ES256K` `ES384` `ES512` | EC private / public key          |
 
-The default is `HS256` for a secret, and `RS256` for a private / public key.
-The `alg` in the token header must be the same as the algorithm of the instance.
+The default is `HS256` for a secret, `RS256` (or `PS256` for an RSA-PSS key) for
+an RSA key, and the matching `ES*` algorithm for an EC key. The `alg` in the
+token header must be the same as the algorithm of the instance.
 
 ### Use RSA key
 
 ```typescript
 // sign and verify, the public key is derived from the private key
 const signer = new JWT({ privateKey: "-----BEGIN PRIVATE KEY-----..." });
-const token = signer.sign({ uid: 1234 });
+const token = signer.sign({ uid: 1234, exp: signer.now + 3600 });
 
 // verify only
 const verifier = new JWT(
@@ -72,6 +85,10 @@ const verifier = new JWT(
 );
 const payload = verifier.verify(token);
 ```
+
+A PEM string passed directly (`new JWT(pemString)`) is rejected instead of
+being silently used as an HMAC secret. RSA keys must be at least 2048 bits, and
+EC keys must use the curve required by the selected algorithm.
 
 A JWK is also supported.
 
@@ -84,22 +101,26 @@ const verifier = new JWT({ publicKey: { format: "jwk", key: jwk } });
 ### Constructor
 
 ```typescript
-const jwt = new JWT("your jwt secret", {
+const jwt = new JWT("a-string-secret-at-least-256-bits-long", {
   algorithm: "HS512",
   issuer: "my-service",
 });
 ```
 
-| Option           | Claim | Description                                              |
-| ---------------- | ----- | -------------------------------------------------------- |
-| `algorithm`      |       | The algorithm used to sign and verify                    |
-| `issuer`         | `iss` | Set when sign, and must be the same when verify          |
-| `subject`        | `sub` | Set when sign, and must be the same when verify          |
-| `audience`       | `aud` | Set when sign, and must be the same when verify          |
-| `jwtID`          | `jti` | Set when sign, and must be the same when verify          |
-| `expirationTime` | `exp` | Unix timestamp in seconds, set when sign                 |
-| `notBefore`      | `nbf` | Unix timestamp in seconds, set when sign                 |
-| `issuedAt`       | `iat` | Unix timestamp in seconds, set when sign, default is now |
+| Option              | Claim | Description                                                   |
+| ------------------- | ----- | ------------------------------------------------------------- |
+| `algorithm`         |       | The algorithm used to sign and verify                         |
+| `issuer`            | `iss` | Set when sign, and must be the same when verify               |
+| `subject`           | `sub` | Set when sign, and must be the same when verify               |
+| `audience`          | `aud` | `string` or `string[]`, set when sign and matched when verify |
+| `kid`               | `kid` | Key id, set when sign and must be the same when verify        |
+| `jwtID`             | `jti` | Set when sign, and must be the same when verify               |
+| `expirationTime`    | `exp` | Unix timestamp in seconds, set when sign                      |
+| `notBefore`         | `nbf` | Unix timestamp in seconds, set when sign                      |
+| `issuedAt`          | `iat` | Unix timestamp in seconds, set when sign, default is now      |
+| `requireExpiration` |       | Require `exp`, default `false`                                |
+| `clockTolerance`    |       | Clock tolerance in seconds, default `0`                       |
+| `maxTokenAge`       |       | Maximum age in seconds measured from `iat`, verify only       |
 
 `expirationTime`, `notBefore` and `issuedAt` are absolute timestamps, not durations.
 To make every token expire after a period, set `exp` in the payload.
@@ -110,9 +131,18 @@ const token = jwt.sign({ uid: 1234, exp: jwt.now + 3600 });
 
 ### Sign and verify
 
-`sign(payload, options)` accepts `issuer`, `subject`, `audience`, `jwtID`, `expirationTime`, `notBefore` and `issuedAt`.
+`sign(payload, options)` accepts `issuer`, `subject`, `audience`, `kid`, `jwtID`, `expirationTime`, `notBefore`, `issuedAt` and `requireExpiration`.
 
-`verify(token, options)` accepts `issuer`, `subject`, `audience`, `jwtID`, and `currentTime` (in milliseconds, default is `Date.now()`).
-A `currentTime` that is not a finite number is a mistake of the caller, so `verify` throws a `TypeError` for it.
+`verify(token, options)` accepts `issuer`, `subject`, `audience`, `kid`, `jwtID`, `requireExpiration`, `clockTolerance`, `maxTokenAge`, and `currentTime` (in milliseconds, default is `Date.now()`). A `currentTime` that is not a finite number is a mistake of the caller, so `verify` throws a `TypeError` for it.
 
-The options of the instance take precedence over the options of `sign` / `verify`, and the claims in the payload take precedence over both when sign.
+Tokens are parsed strictly: exactly three parts, canonical unpadded base64url
+segments, and `exp`/`nbf`/`iat` must be finite numbers. The signature is checked
+before any claim in the payload is read.
+
+For registered claim values (`issuer`, `subject`, `audience`, `jwtID`,
+`expirationTime`, `notBefore`, `issuedAt`), the instance options take precedence
+over the options of `sign` / `verify`.
+`requireExpiration`, `allowNoExpiration`, `clockTolerance`, `maxTokenAge` and
+`kid` can be overridden per call: a value passed to `sign` / `verify` takes
+precedence over the instance setting. The claims in the payload take precedence
+over both when sign.

@@ -24,7 +24,7 @@
     "build": "tsc -p tsconfig.build.json",
     "lint": "eslint .",
     "push": "yarn version --patch && git push && git push --tags",
-    "test": "ts-node ./tests/index.test.ts"
+    "test": "ts-node ./tests/index.test.ts && ts-node ./tests/security.test.ts"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

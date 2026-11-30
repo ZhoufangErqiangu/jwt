@@ -1,8 +1,10 @@
 import { strictEqual, throws } from "node:assert";
+import { createHmac } from "node:crypto";
 import { describe, test } from "node:test";
 import JWT, {
   JWTError,
   JWTErrorExpired,
+  JWTErrorExpirationRequired,
   JWTErrorInvalidAlgorithm,
   JWTErrorInvalidAudience,
   JWTErrorInvalidIssuer,
@@ -13,8 +15,16 @@ import JWT, {
   JWTErrorInvalidTokenLength,
 } from "../src";
 
-const SECRET = "a-string-secret-at-least-256-bits-long";
+// Test fixture only: this is not a real credential. The deterministic value is
+// committed on purpose so the tests below are reproducible.
+// gitleaks:allow
+// trufflehog:ignore
+const SECRET = "a-string-secret-at-least-256-bits-long"; // pragma: allowlist secret
 
+// Test fixture only: this is not a real private key.
+// gitleaks:allow
+// trufflehog:ignore
+// pragma: allowlist secret
 const PRIVATE_KEY = `-----BEGIN PRIVATE KEY-----
 MIIEvwIBADANBgkqhkiG9w0BAQEFAASCBKkwggSlAgEAAoIBAQC7VJTUt9Us8cKj
 MzEfYyjiWA4R4/M2bS1GB4t7NXp98C3SC6dVMvDuictGeurT8jNbvJZHtCSuYEvu
@@ -43,6 +53,8 @@ VBIovic5l0xFkEHskAjFTevO86Fsz1C2aSeRKSqGFoOQ0tmJzBEs1R6KqnHInicD
 TQrKhArgLXX4v3CddjfTRJkFWDbE/CkvKZNOrcf1nhaGCPspRJj2KUkj1Fhl9Cnc
 dn/RsYEONbwQSjIfMPkvxF+8HQ==
 -----END PRIVATE KEY-----`;
+
+// Test fixture only: public half of the test key pair above.
 const PUBLIC_KEY = `-----BEGIN PUBLIC KEY-----
 MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAu1SU1LfVLPHCozMxH2Mo
 4lgOEePzNm0tRgeLezV6ffAt0gunVTLw7onLRnrq0/IzW7yWR7QkrmBL7jTKEn5u
@@ -52,6 +64,15 @@ kd3qqGElvW/VDL5AaWTg0nLVkjRo9z+40RQzuVaE8AkAFmxZzow3x+VJYKdjykkJ
 cKWTjpBP2dPwVZ4WWC+9aGVd+Gyn1o0CLelf4rEjGoXbAAEgAqeGUxrcIlbjXfbc
 mwIDAQAB
 -----END PUBLIC KEY-----`;
+
+function signRaw(payload: unknown, secret = SECRET): string {
+  const h = JWT.encode({ alg: "HS256", typ: "JWT" });
+  const p = JWT.encode(payload);
+  const s = createHmac("sha256", secret)
+    .update(`${h}.${p}`)
+    .digest("base64url");
+  return `${h}.${p}.${s}`;
+}
 
 describe("encode unit test", () => {
   test("should encode right", () => {
@@ -301,9 +322,11 @@ describe("JWT verify hardening", () => {
   });
 
   test("should throw because exp is not a number", () => {
-    const token = jwt.sign({ exp: "1" } as never);
     throws(() => {
-      jwt.verify(token);
+      jwt.sign({ exp: "1" } as never);
+    }, JWTErrorInvalidToken);
+    throws(() => {
+      jwt.verify(signRaw({ exp: "1" }));
     }, JWTErrorInvalidToken);
   });
 
@@ -333,11 +356,24 @@ describe("JWT verify hardening", () => {
     }
   });
 
-  test("should ignore null exp and nbf", () => {
-    const token = jwt.sign({ exp: null, nbf: null } as never);
-    strictEqual(jwt.verify(token).exp, null);
-    // Infinity is serialised to null
-    jwt.verify(jwt.sign({ a: 1 }, { expirationTime: Infinity }));
+  test("should reject null exp and nbf", () => {
+    throws(() => {
+      jwt.sign({ exp: null } as never);
+    }, JWTErrorInvalidToken);
+    throws(() => {
+      jwt.sign({ exp: 100, nbf: null } as never);
+    }, JWTErrorInvalidToken);
+    throws(() => {
+      jwt.sign({ a: 1 }, { expirationTime: Infinity });
+    }, JWTErrorInvalidToken);
+  });
+
+  test("should require exp only when opted in", () => {
+    throws(
+      () => new JWT(SECRET, { requireExpiration: true }).sign({ a: 1 }),
+      JWTErrorExpirationRequired,
+    );
+    strictEqual(jwt.verify(jwt.sign({ a: 1 })).a, 1);
   });
 
   test("should throw because current time is not finite", () => {
@@ -353,10 +389,10 @@ describe("JWT verify hardening", () => {
     }, JWTErrorInvalidToken);
   });
 
-  test("parse should stay lenient about extra parts", () => {
-    const r = JWT.parse("a.b.c.d.e");
-    strictEqual(r.length, 3);
-    strictEqual(r[2], "c");
+  test("parse should reject extra parts", () => {
+    throws(() => {
+      JWT.parse("a.b.c.d.e");
+    }, JWTErrorInvalidTokenLength);
   });
 
   test("should throw because of a huge number of parts", () => {
