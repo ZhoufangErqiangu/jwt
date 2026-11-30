@@ -15,8 +15,16 @@ import JWT, {
   JWTErrorInvalidTokenLength,
 } from "../src";
 
-const SECRET = "a-string-secret-at-least-256-bits-long";
+// Test fixture only: this is not a real credential. The deterministic value is
+// committed on purpose so the tests below are reproducible.
+// gitleaks:allow
+// trufflehog:ignore
+const SECRET = "a-string-secret-at-least-256-bits-long"; // pragma: allowlist secret
 
+// Test fixture only: this is not a real private key.
+// gitleaks:allow
+// trufflehog:ignore
+// pragma: allowlist secret
 const PRIVATE_KEY = `-----BEGIN PRIVATE KEY-----
 MIIEvwIBADANBgkqhkiG9w0BAQEFAASCBKkwggSlAgEAAoIBAQC7VJTUt9Us8cKj
 MzEfYyjiWA4R4/M2bS1GB4t7NXp98C3SC6dVMvDuictGeurT8jNbvJZHtCSuYEvu
@@ -45,6 +53,8 @@ VBIovic5l0xFkEHskAjFTevO86Fsz1C2aSeRKSqGFoOQ0tmJzBEs1R6KqnHInicD
 TQrKhArgLXX4v3CddjfTRJkFWDbE/CkvKZNOrcf1nhaGCPspRJj2KUkj1Fhl9Cnc
 dn/RsYEONbwQSjIfMPkvxF+8HQ==
 -----END PRIVATE KEY-----`;
+
+// Test fixture only: public half of the test key pair above.
 const PUBLIC_KEY = `-----BEGIN PUBLIC KEY-----
 MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAu1SU1LfVLPHCozMxH2Mo
 4lgOEePzNm0tRgeLezV6ffAt0gunVTLw7onLRnrq0/IzW7yWR7QkrmBL7jTKEn5u

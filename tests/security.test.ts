@@ -17,7 +17,10 @@ import JWT, {
   JWTHeader,
 } from "../src";
 
-const SECRET = "a-string-secret-at-least-256-bits-long";
+// Test fixture only: this is not a real credential.
+// gitleaks:allow
+// trufflehog:ignore
+const SECRET = "a-string-secret-at-least-256-bits-long"; // pragma: allowlist secret
 const FUTURE = 4102444800;
 
 const RSA_2048 = generateKeyPairSync("rsa", { modulusLength: 2048 });
