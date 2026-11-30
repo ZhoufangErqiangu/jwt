@@ -7,9 +7,12 @@ import JWT, {
   JWTErrorExpired,
   JWTErrorInvalidAlgorithm,
   JWTErrorInvalidAudience,
+  JWTErrorInvalidIssuer,
+  JWTErrorInvalidJwtId,
   JWTErrorInvalidKey,
   JWTErrorMalformed,
   JWTErrorInvalidSignature,
+  JWTErrorInvalidSubject,
   JWTErrorInvalidToken,
   JWTErrorInvalidTokenLength,
   JWTErrorNotBefore,
@@ -139,6 +142,31 @@ describe("J2 key type confusion is rejected", () => {
     throws(() => new JWT({ secret: RSA_2048.publicKey }), JWTErrorInvalidKey);
     strictEqual(new JWT(SECRET).algorithm, "HS256");
     strictEqual(new JWT({ secret: SECRET }).algorithm, "HS256");
+  });
+
+  test("privateKey and publicKey are accepted only when they match", () => {
+    const signer = new JWT({
+      privateKey: RSA_2048.privateKey,
+      publicKey: RSA_2048.publicKey,
+    });
+    strictEqual(signer.verify(signer.sign({ exp: FUTURE })).exp, FUTURE);
+
+    throws(
+      () =>
+        new JWT({
+          privateKey: RSA_2048.privateKey,
+          publicKey: RSA_1024.publicKey,
+        }),
+      JWTErrorInvalidKey,
+    );
+    throws(
+      () =>
+        new JWT({
+          privateKey: RSA_2048.privateKey,
+          publicKey: "not a key",
+        }),
+      JWTErrorInvalidKey,
+    );
   });
 
   test("RS256 and HS256 tokens are not interchangeable", () => {
@@ -284,6 +312,51 @@ describe("J5 PS and ES algorithms", () => {
     );
   });
 
+  test("malformed ECDSA signatures throw JWTErrorInvalidSignature", () => {
+    const cases = [
+      [EC_P256, "ES256"],
+      [EC_P384, "ES384"],
+      [EC_P521, "ES512"],
+      [EC_K1, "ES256K"],
+    ] as const;
+
+    for (const [pair, algorithm] of cases) {
+      const signer = new JWT({ privateKey: pair.privateKey }, { algorithm });
+      const verifier = new JWT({ publicKey: pair.publicKey }, { algorithm });
+      const [h, p] = JWT.parse(signer.sign({ exp: FUTURE }));
+      for (const signature of ["", "AA", "AAAA"]) {
+        throws(
+          () => verifier.verify(`${h}.${p}.${signature}`),
+          JWTErrorInvalidSignature,
+        );
+      }
+    }
+  });
+
+  test("malformed signatures only throw JWTError subclasses", () => {
+    const cases = [
+      [new JWT(SECRET), "HS256"],
+      [
+        new JWT({ publicKey: RSA_2048.publicKey }, { algorithm: "RS256" }),
+        "RS256",
+      ],
+      [
+        new JWT({ publicKey: RSA_2048.publicKey }, { algorithm: "PS256" }),
+        "PS256",
+      ],
+      [
+        new JWT({ publicKey: EC_P256.publicKey }, { algorithm: "ES256" }),
+        "ES256",
+      ],
+    ] as const;
+
+    for (const [verifier, algorithm] of cases) {
+      const h = JWT.encode({ alg: algorithm, typ: "JWT" });
+      const p = JWT.encode({ exp: FUTURE });
+      throws(() => verifier.verify(`${h}.${p}.AA`), JWTError);
+    }
+  });
+
   test("PS256 round trips and is not accepted as RS256", () => {
     const signer = new JWT(
       { privateKey: RSA_2048.privateKey },
@@ -424,6 +497,20 @@ describe("J8 clock tolerance and maximum token age", () => {
     );
   });
 
+  test("instance-level clockTolerance and maxTokenAge are applied", () => {
+    const tolerant = new JWT(SECRET, { clockTolerance: 1 });
+    const token = tolerant.sign({ exp: 100 });
+    strictEqual(tolerant.verify(token, { currentTime: 100_000 }).exp, 100);
+
+    const limited = new JWT(SECRET, { maxTokenAge: 100 });
+    const old = limited.sign({ exp: 10_000, iat: 100 });
+    strictEqual(limited.verify(old, { currentTime: 200_000 }).iat, 100);
+    throws(
+      () => limited.verify(old, { currentTime: 201_000 }),
+      JWTErrorTokenTooOld,
+    );
+  });
+
   test("negative tolerance or maxTokenAge is a caller error", () => {
     const token = jwt.sign({ exp: FUTURE });
     throws(() => jwt.verify(token, { clockTolerance: -1 }), TypeError);
@@ -471,6 +558,29 @@ describe("J10 claims, types and kid", () => {
 
     const single = jwt.sign({ exp: FUTURE, aud: "a" });
     strictEqual(jwt.verify(single, { audience: ["a", "b"] }).exp, FUTURE);
+  });
+
+  test("claim types are only enforced when the claim is expected", () => {
+    for (const claims of [{ sub: 123 }, { iss: 123 }, { jti: 7 }, { aud: 5 }]) {
+      strictEqual(jwt.verify(signRaw({ exp: FUTURE, ...claims })).exp, FUTURE);
+    }
+
+    throws(
+      () => jwt.verify(signRaw({ exp: FUTURE, sub: 123 }), { subject: "123" }),
+      JWTErrorInvalidSubject,
+    );
+    throws(
+      () => jwt.verify(signRaw({ exp: FUTURE, iss: 123 }), { issuer: "123" }),
+      JWTErrorInvalidIssuer,
+    );
+    throws(
+      () => jwt.verify(signRaw({ exp: FUTURE, jti: 7 }), { jwtID: "7" }),
+      JWTErrorInvalidJwtId,
+    );
+    throws(
+      () => jwt.verify(signRaw({ exp: FUTURE, aud: 5 }), { audience: "5" }),
+      JWTErrorInvalidAudience,
+    );
   });
 
   test("kid is signed and checked", () => {

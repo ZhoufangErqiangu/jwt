@@ -139,4 +139,10 @@ Tokens are parsed strictly: exactly three parts, canonical unpadded base64url
 segments, and `exp`/`nbf`/`iat` must be finite numbers. The signature is checked
 before any claim in the payload is read.
 
-The options of the instance take precedence over the options of `sign` / `verify`, and the claims in the payload take precedence over both when sign.
+For registered claim values (`issuer`, `subject`, `audience`, `jwtID`,
+`expirationTime`, `notBefore`, `issuedAt`), the instance options take precedence
+over the options of `sign` / `verify`.
+`requireExpiration`, `allowNoExpiration`, `clockTolerance`, `maxTokenAge` and
+`kid` can be overridden per call: a value passed to `sign` / `verify` takes
+precedence over the instance setting. The claims in the payload take precedence
+over both when sign.

@@ -367,6 +367,7 @@ interface JWTAlgorithmInfo {
   readonly family: JWTAlgorithmFamily;
   readonly hash: string;
   readonly curve?: string;
+  readonly signatureLength?: number;
 }
 
 const JWT_ALGORITHM_MAP: Record<string, JWTAlgorithmInfo | undefined> = {
@@ -379,10 +380,30 @@ const JWT_ALGORITHM_MAP: Record<string, JWTAlgorithmInfo | undefined> = {
   PS256: { family: "pss", hash: "sha256" },
   PS384: { family: "pss", hash: "sha384" },
   PS512: { family: "pss", hash: "sha512" },
-  ES256: { family: "ec", hash: "sha256", curve: "prime256v1" },
-  ES256K: { family: "ec", hash: "sha256", curve: "secp256k1" },
-  ES384: { family: "ec", hash: "sha384", curve: "secp384r1" },
-  ES512: { family: "ec", hash: "sha512", curve: "secp521r1" },
+  ES256: {
+    family: "ec",
+    hash: "sha256",
+    curve: "prime256v1",
+    signatureLength: 64,
+  },
+  ES256K: {
+    family: "ec",
+    hash: "sha256",
+    curve: "secp256k1",
+    signatureLength: 64,
+  },
+  ES384: {
+    family: "ec",
+    hash: "sha384",
+    curve: "secp384r1",
+    signatureLength: 96,
+  },
+  ES512: {
+    family: "ec",
+    hash: "sha512",
+    curve: "secp521r1",
+    signatureLength: 132,
+  },
 };
 
 const JWT_REGISTERED_CLAIMS = [
@@ -494,12 +515,32 @@ export class JWT {
           input.privateKey as JWTKeyPrivateKey["privateKey"],
         );
         // derive the public key from the private key
+        let derivedPublicKey: KeyObject;
         try {
-          publicKey = createPublicKey(privateKey);
+          derivedPublicKey = createPublicKey(privateKey);
         } catch (error) {
           throw new JWTErrorInvalidKey(
             `invalid private key: ${JWT.errorMessage(error)}`,
           );
+        }
+        if (hasPublicKey) {
+          const providedPublicKey = JWT.toPublicKey(
+            input.publicKey as JWTKeyPublicKey["publicKey"],
+          );
+          let matches: boolean;
+          try {
+            matches = derivedPublicKey.equals(providedPublicKey);
+          } catch {
+            matches = false;
+          }
+          if (!matches) {
+            throw new JWTErrorInvalidKey(
+              "the provided `publicKey` does not match `privateKey`",
+            );
+          }
+          publicKey = providedPublicKey;
+        } else {
+          publicKey = derivedPublicKey;
         }
       } else if (hasPublicKey) {
         publicKey = JWT.toPublicKey(
@@ -777,23 +818,21 @@ export class JWT {
   private checkPayload(input: JWTPayload, options: JWTVerifyOptions = {}) {
     const payload = input as Record<string, unknown>;
 
-    // check the types of the registered claims before comparing them
-    for (const claim of ["iss", "sub", "jti"] as const) {
-      if (payload[claim] !== undefined) {
-        JWT.assertString(payload[claim], claim);
-      }
-    }
-    if (payload.aud !== undefined) JWT.assertAudience(payload.aud, "aud");
-
     // check issuer
     const iss = this.issuer ?? options.issuer;
-    if (iss !== undefined && payload.iss !== iss) {
+    if (
+      iss !== undefined &&
+      (typeof payload.iss !== "string" || payload.iss !== iss)
+    ) {
       throw new JWTErrorInvalidIssuer(payload.iss, iss);
     }
 
     // check subject
     const sub = this.subject ?? options.subject;
-    if (sub !== undefined && payload.sub !== sub) {
+    if (
+      sub !== undefined &&
+      (typeof payload.sub !== "string" || payload.sub !== sub)
+    ) {
       throw new JWTErrorInvalidSubject(payload.sub, sub);
     }
 
@@ -801,12 +840,19 @@ export class JWT {
     const aud = this.audience ?? options.audience;
     if (aud !== undefined) {
       const expect = Array.isArray(aud) ? aud : [aud];
-      const actual =
-        payload.aud === undefined
-          ? []
-          : Array.isArray(payload.aud)
-            ? (payload.aud as string[])
-            : [payload.aud as string];
+      let actual: string[];
+      if (payload.aud === undefined) {
+        actual = [];
+      } else if (typeof payload.aud === "string") {
+        actual = [payload.aud];
+      } else if (
+        Array.isArray(payload.aud) &&
+        payload.aud.every((item) => typeof item === "string")
+      ) {
+        actual = payload.aud as string[];
+      } else {
+        throw new JWTErrorInvalidAudience(payload.aud, aud);
+      }
       if (!expect.some((item) => actual.includes(item))) {
         throw new JWTErrorInvalidAudience(payload.aud, aud);
       }
@@ -814,7 +860,10 @@ export class JWT {
 
     // check jwt id
     const jti = this.jwtID ?? options.jwtID;
-    if (jti !== undefined && payload.jti !== jti) {
+    if (
+      jti !== undefined &&
+      (typeof payload.jti !== "string" || payload.jti !== jti)
+    ) {
       throw new JWTErrorInvalidJwtId(payload.jti, jti);
     }
 
@@ -924,31 +973,44 @@ export class JWT {
     }
 
     const info = JWT.algorithmInfo(algorithm);
+    if (
+      info.family === "ec" &&
+      info.signatureLength !== undefined &&
+      signature.length !== info.signatureLength
+    ) {
+      throw new JWTErrorInvalidSignature();
+    }
+
     const verify = createVerify(info.hash);
     verify.update(input, encoding);
     verify.end();
 
     let valid: boolean;
-    switch (info.family) {
-      case "ec":
-        valid = verify.verify(
-          { key: this.publicKey, dsaEncoding: "ieee-p1363" },
-          signature,
-        );
-        break;
-      case "pss":
-        valid = verify.verify(
-          {
-            key: this.publicKey,
-            padding: constants.RSA_PKCS1_PSS_PADDING,
-            saltLength: constants.RSA_PSS_SALTLEN_DIGEST,
-          },
-          signature,
-        );
-        break;
-      default:
-        valid = verify.verify(this.publicKey, signature);
-        break;
+    try {
+      switch (info.family) {
+        case "ec":
+          valid = verify.verify(
+            { key: this.publicKey, dsaEncoding: "ieee-p1363" },
+            signature,
+          );
+          break;
+        case "pss":
+          valid = verify.verify(
+            {
+              key: this.publicKey,
+              padding: constants.RSA_PKCS1_PSS_PADDING,
+              saltLength: constants.RSA_PSS_SALTLEN_DIGEST,
+            },
+            signature,
+          );
+          break;
+        default:
+          valid = verify.verify(this.publicKey, signature);
+          break;
+      }
+    } catch {
+      // Node may throw for malformed signatures instead of returning false.
+      throw new JWTErrorInvalidSignature();
     }
 
     if (!valid) {
