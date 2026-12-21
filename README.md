@@ -1,5 +1,7 @@
 # JWT
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-007677.svg)](LICENSE)
+
 JSON Web Token
 
 ## Reference
@@ -146,3 +148,7 @@ over the options of `sign` / `verify`.
 `kid` can be overridden per call: a value passed to `sign` / `verify` takes
 precedence over the instance setting. The claims in the payload take precedence
 over both when sign.
+
+## License
+
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) © 2026 Alex Liu.

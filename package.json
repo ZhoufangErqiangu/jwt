@@ -12,7 +12,7 @@
     "type": "git",
     "url": "git+https://github.com/ZhoufangErqiangu/jwt.git"
   },
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "files": [
